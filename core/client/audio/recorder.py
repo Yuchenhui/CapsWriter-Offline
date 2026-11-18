@@ -344,10 +344,21 @@ class AudioRecorder:
 
                     # 在线识别结果 (本地改 2026-09-25): 拿到了服务端就跳过本地识别; 超时 / 失败为空, 服务端本地识别兜底
                     cloud_text = ''
-                    if self._cloud is not None:
+                    _cloud_obj = self._cloud
+                    if _cloud_obj is not None:
                         from core.client.audio import cloud_asr
-                        cloud_text = await self._cloud.finish(cloud_asr.finish_timeout()) or ''
+                        cloud_text = await _cloud_obj.finish(cloud_asr.finish_timeout()) or ''
                         self._cloud = None
+                    # 本地改 2026-11-18: 云端各家都正常应答却一个字都没有, 而且是很短的句子 (= 按了键没说话):
+                    # 不再走本地识别 —— 本地模型会把词库整份复读成结果, 还要先等模型重新加载 (实测 5.7s).
+                    # 只有「应答过」才算; 超时/断网仍照常走本地兜底.
+                    if not cloud_text and getattr(_cloud_obj, 'no_speech', False) and self._duration <= 3.0:
+                        trace_event(self.task_id, 'rejected', reason='cloud_empty_no_speech',
+                                    duration=round(self._duration, 2), requested_engine=Config.asr_engine)
+                        logger.info(f'云端全部应答但无文字 (音频 {self._duration:.1f}s), 判没说话, 不走本地识别, 任务ID: {self.task_id}')
+                        from core.client.ui.recording_toast import warn_active
+                        warn_active('no voice detected')
+                        break
                     trace_event(self.task_id, 'asr_route', requested_engine=Config.asr_engine,
                                 route='cloud' if cloud_text else 'local', cloud_chars=len(cloud_text),
                                 reason='cloud_result' if cloud_text else

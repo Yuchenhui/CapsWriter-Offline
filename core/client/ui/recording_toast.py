@@ -119,6 +119,7 @@ class RecordingToast:
         self._manager = None
         self._msg_id: Optional[str] = None
         self._processing = False
+        self._warned = False     # 本地改 2026-11-18: 本句已切过警示态 (没声音 / 词库回显); 置位后不再接受 processing 切换
 
     def start(self, waiting: bool = False) -> None:
         """开始显示悬浮提示（先关掉可能残留的上一个胶囊）"""
@@ -144,6 +145,7 @@ class RecordingToast:
             )
             self._msg_id = self._manager.add_message(msg)
             self._processing = False
+            self._warned = False
             _register(self)
             if waiting:
                 self._manager.update_toast(self._msg_id, 'waiting')
@@ -165,6 +167,10 @@ class RecordingToast:
             duration: 本次录音时长（秒），0 表示未知（超时保持默认）。
         """
         if self._msg_id is None or self._manager is None:
+            return
+        if self._warned:              # 本地改 2026-11-18: 本句已判拒 (没声音 / 词库回显), 松开时的 processing 不许把警示态顶掉.
+                                      # 原实现是两线程裸写窗口 _mode, 谁后写谁生效, 静音句会卡在「正在转文字」等到超时兜底.
+            logger.debug('[toast.warn] 已是警示态, 忽略 processing 切换')
             return
         try:
             timeout_ms = int(duration * 800) + 10_000
@@ -210,6 +216,7 @@ class RecordingToast:
             logger.warning('[toast.warn] msg_id/manager 为 None, 直接 return')
             return
         try:
+            self._warned = True       # 先置位再切: 另一个线程可能紧接着调 processing()
             self._manager.update_toast(self._msg_id, 'warn:' + text)
             self._processing = False
             logger.info('[toast.warn] update_toast(warn:...) 已发, 等 _tick 切到 warn mode')

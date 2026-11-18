@@ -517,6 +517,9 @@ class Chain:
     def __init__(self, key: str, primary, fallbacks: list):
         self._key, self._primary, self._fallbacks = key, primary, fallbacks
         self._pcm, self._live, self._done = [], [], False
+        # 本地改 2026-11-18: 所有实际应答过的引擎都返回空文字 = 本句大概率没说话 (区别于超时/断网).
+        # recorder 用它在这种短句上跳过本地识别, 避免本地模型把词库整份复读成结果.
+        self.no_speech = False
 
     def feed(self, pcm16k: np.ndarray) -> None:
         if self._done:
@@ -553,6 +556,7 @@ class Chain:
 
         _chain_running = True
         net_fail = 0                     # 累计 timeout/net 类失败; ≥2 判网络层问题, 不再试后续候补
+        answered = answered_empty = 0    # 正常应答过的引擎数 / 其中返回空文字的 (判「没说话」用)
         try:
             if self._primary is not None:
                 pending[asyncio.ensure_future(self._primary.finish(timeout))] = (self._key, self._primary)
@@ -567,8 +571,13 @@ class Chain:
                 for d in done:
                     k, b = pending.pop(d)
                     text = None if d.cancelled() or d.exception() is not None else d.result()
-                    if b is not None and getattr(b, '_last_kind', None) in ('timeout', 'net'):
+                    _kind = None if b is None else getattr(b, '_last_kind', None)
+                    if _kind in ('timeout', 'net'):
                         net_fail += 1
+                    elif not text:
+                        answered += 1
+                        if _kind == 'empty':
+                            answered_empty += 1
                     if not text and k == self._key:
                         primary_failed = True     # 主力报错时它自己已提示过原因, 候补接上后不再提示
                     if text:
@@ -586,7 +595,11 @@ class Chain:
                     break
                 if queue:                     # 超过 hedge 秒没人出结果, 或有人失败了: 再拉一个候补
                     start_next()
-            logger.warning(f'主力 {self._key} 与候补 {self._fallbacks} 都没出结果, 用本地识别')
+            self.no_speech = bool(answered) and answered == answered_empty and net_fail == 0
+            if self.no_speech:
+                logger.warning(f'{self._key} 与候补全部正常应答但没有文字 (应答 {answered} 次), 判本句没说话')
+            else:
+                logger.warning(f'主力 {self._key} 与候补 {self._fallbacks} 都没出结果, 用本地识别')
             return None
         finally:
             _chain_running = False
@@ -640,6 +653,7 @@ class BatchASR:
         except Exception as e:
             logger.debug(f'记录在线识别用量失败: {e}')
         if not re.sub(r'[\W_]+', '', text):      # 空或只有标点 / 符号 = 没识别到
+            self._last_kind = 'empty'            # 本地改 2026-11-18: 引擎正常应答但无文字 = 大概率没说话. Chain 靠它区分「没声音」和「没连上」
             logger.warning(f'在线识别 {self._model} {time.perf_counter() - t:.2f}s 后返回空文字, 用本地识别 '
                            f'(音频 {len(pcm) / 16000:.1f}s, 峰值 {int(np.abs(pcm).max()) if len(pcm) else 0})')
             return None
