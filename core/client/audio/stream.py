@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 from collections import deque
 import sys
@@ -311,11 +312,26 @@ class AudioStreamManager:
     @staticmethod
     def _reload_portaudio() -> None:
         # 本地改 F5 (参考上游 PR #460): 不再 dlclose/dlopen 卸载共享库 —— 旧流的 CFFI 回调可能仍引用它
+        # 本地改 2026-11-21: terminate/initialize 会拆掉整个 PortAudio, 必须和麦克风探测线程互斥.
+        # 今天两次 0xc0000374 (10:20:57 / 11:58:12) 都是"watch 线程正在 _alive() 开关探针流" +
+        # "本函数在另一线程 terminate" 并发造成的 C 层堆损坏. guard 会先排空待关的探针流再拿锁.
+        guard = contextlib.nullcontext()
+        probe_guard = None
         try:
-            sd._terminate()
-            sd._initialize()
+            from core.client.audio.default_device_watch import portaudio_reload_guard
+            probe_guard = portaudio_reload_guard()
+            guard = probe_guard
         except Exception as e:
-            logger.warning(f"重载 PortAudio 时发生警告: {e}")
+            logger.debug(f"获取 PortAudio 重载互斥锁失败 (不阻塞重载): {e}")
+        try:
+            with guard:
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception as e:
+                    logger.warning(f"重载 PortAudio 时发生警告: {e}")
+        finally:
+            del probe_guard
 
     def _stop_locked(self) -> None:
         with self._audio_lock:

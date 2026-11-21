@@ -5,6 +5,7 @@ PortAudio 只在打开流时取一次默认设备, 之后系统里换了默认�
 这里每 2 秒用 Core Audio (IMMDeviceEnumerator) 读一次默认录音端点 ID, 变了就在不录音时 reopen().
 纯 ctypes 调 COM vtable, 不依赖 comtypes / pycaw.
 """
+import contextlib
 import ctypes
 import logging
 import threading
@@ -23,6 +24,37 @@ CLSCTX_ALL = 0x17
 _closer_lock = threading.Lock()
 _closer_s: list = []
 _closer_thread: Optional[threading.Thread] = None
+
+# 本地改 2026-11-21: 所有 PortAudio 打开/关闭/terminate 必须串行.
+# 崩溃现场 (10:20:57 / 11:58:12 两次 0xc0000374 ntdll 堆损坏) 都是: watch 线程正用 _alive 开探针流,
+# 同时 stream.reopen() 在另一线程 sd._terminate()+_initialize() 拆掉整个 PortAudio.
+# PortAudio 的 C 层不保证这种并发安全 -> 访问已释放内存. 下面这把 RLock 把三者圈进同一临界区:
+# _alive 开流、_closer_loop 关流、AudioStreamManager._reload_portaudio 重载库.
+# 加锁顺序固定为 stream._lock -> _probe_lock (reopen 与 watch 都是这个顺序), 不会互等.
+_probe_lock = threading.RLock()
+
+
+@contextlib.contextmanager
+def portaudio_reload_guard():
+    """重载 PortAudio 前取独占权: 先排空待关的探针流, 再持锁让调用方 terminate/initialize.
+    这样 terminate 时不存在"另一个线程正在开关流"的状态."""
+    with _probe_lock:
+        _drain_closer_locked()
+        yield
+
+
+def _drain_closer_locked() -> None:
+    """(调用方已持 _probe_lock) 把排队中的探针流就地关完, 免得 terminate 之后才关到旧句柄"""
+    while True:
+        with _closer_lock:
+            s = _closer_s.pop(0) if _closer_s else None
+        if s is None:
+            return
+        try:
+            s.stop()
+            s.close()
+        except Exception:
+            pass
 
 
 class _GUID(ctypes.Structure):
@@ -89,17 +121,18 @@ def _alive(name_part: str, timeout: float = 3.0):
             got.append(float(np.abs(indata).max()))
 
     try:
-        # PortAudio 设备表是快照, 只在重开流 / 闲置释放时刷新; 之后才插上的接收器要等到那时才认
-        idx = next(i for i, d in enumerate(sd.query_devices()) if d['max_input_channels'] > 0 and name_part in d['name']
-                   and sd.query_hostapis(d['hostapi'])['name'] == 'Windows WASAPI')
-        rate = int(sd.query_devices(idx)['default_samplerate'])
-        s = sd.InputStream(device=idx, channels=1, samplerate=rate, dtype='float32', callback=cb)
-        t0 = time.monotonic()
-        s.start()
-        while time.monotonic() - t0 < timeout and len(got) < 4:
-            time.sleep(0.05)
-        # 收尾可能卡死: 放守护线程, 不堵 watch (2026-11-08 实测 stop/close 卡 5 分钟)
-        threading.Thread(target=_safe_close, args=(s,), daemon=True).start()
+        with _probe_lock:   # 本地改 2026-11-21: 与 _reload_portaudio 的 terminate 互斥 (见 _probe_lock 注释)
+            # PortAudio 设备表是快照, 只在重开流 / 闲置释放时刷新; 之后才插上的接收器要等到那时才认
+            idx = next(i for i, d in enumerate(sd.query_devices()) if d['max_input_channels'] > 0 and name_part in d['name']
+                       and sd.query_hostapis(d['hostapi'])['name'] == 'Windows WASAPI')
+            rate = int(sd.query_devices(idx)['default_samplerate'])
+            s = sd.InputStream(device=idx, channels=1, samplerate=rate, dtype='float32', callback=cb)
+            t0 = time.monotonic()
+            s.start()
+            while time.monotonic() - t0 < timeout and len(got) < 4:
+                time.sleep(0.05)
+            # 收尾可能卡死: 放守护线程, 不堵 watch (2026-11-08 实测 stop/close 卡 5 分钟)
+            threading.Thread(target=_safe_close, args=(s,), daemon=True).start()
     except Exception as e:
         logger.debug(f'探测麦克风 {name_part} 失败: {e}')
         return None
@@ -125,8 +158,9 @@ def _closer_loop() -> None:
         if s is None:
             return
         try:
-            s.stop()
-            s.close()
+            with _probe_lock:   # 本地改 2026-11-21: 关探针流同样不能和 PortAudio 重载并发
+                s.stop()
+                s.close()
         except Exception:
             pass
 
