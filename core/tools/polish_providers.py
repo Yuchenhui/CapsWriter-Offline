@@ -43,9 +43,9 @@ PROVIDERS = {
         'key_env': 'ZHIPU_API_KEY',
     },
     'step': {                        # Step Plan 订阅通道; 低推理适合短句校对
-        'name': 'Step 5 Preview',
+        'name': 'Step 5',
         'url': 'https://api.stepfun.com/step_plan/v1/chat/completions',
-        'model': 'step-5-preview',
+        'model': 'step-5',           # 2026-12-03: preview 退役, 迁到 GA id; 单句实测 1.8s (preview 0.7s)
         'key_env': 'STEP_API_KEY',
         'timeout': 15.0,  # Step 5 即使用 low 仍可能慢于普通整理的 3 秒上限
         'body': {'thinking': None, 'reasoning_effort': 'low', 'max_tokens': 1024},
